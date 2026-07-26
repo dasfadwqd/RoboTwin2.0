@@ -1,0 +1,283 @@
+微调Pi0和评估 — blocks_ranking_rgb_new (UR5-WSG 单臂)
+================================================================================
+
+任务概况
+--------
+- 任务名称: blocks_ranking_rgb_new
+- 机器人: UR5-WSG (单臂, dual_arm=False)
+- 数据路径: data/blocks_ranking_rgb_new/demo_clean_new/
+- 数据量: 300 条 episode
+- 相机: head_camera + left_camera + right_camera (3 个视角)
+- 动作维度: 14 维 (左臂6关节+左夹爪1 + 右臂6关节+右夹爪1)
+
+
+================================================================================
+1. 环境安装
+================================================================================
+
+我们使用 uv 管理 Python 依赖，可以将 uv 添加到 conda 环境中。
+
+conda activate RoboTwin
+
+# 安装 uv
+pip install uv
+
+uv 安装完成后，运行以下命令设置环境：
+
+cd policy/pi0
+
+# 在 uv 环境中安装依赖
+GIT_LFS_SKIP_SMUDGE=1 uv sync
+
+如果要在 RoboTwin 中评估 pi0 策略，需要在 uv 环境中安装 curobo：
+
+conda deactivate
+source .venv/bin/activate
+# 此时应处于 (openpi) 环境中
+cd ../../envs
+git clone https://github.com/NVlabs/curobo.git
+cd curobo
+pip install -e . --no-build-isolation
+cd ../../policy/pi0/
+
+
+================================================================================
+2. 准备 task_config（评估用）
+================================================================================
+
+你的数据采集时使用的是 demo_clean_new.yml（无 domain randomization）。demo_randomized_new.yml（随机化）
+
+
+================================================================================
+3. 生成 openpi 数据
+================================================================================
+
+首先在 policy/pi0 目录下创建 processed_data 和 training_data 文件夹：
+
+cd policy/pi0
+mkdir -p processed_data && mkdir -p training_data
+
+3.1 将 RoboTwin 数据转换为 HDF5 格式
+
+    bash process_data_pi0.sh blocks_ranking_rgb_new demo_clean_new 300
+
+    如果成功，会在 policy/pi0/processed_data/ 下生成:
+    blocks_ranking_rgb_new-demo_clean_new-300/
+    ├── episode_0/
+    │   ├── instructions.json
+    │   └── episode_0.hdf5
+    ├── episode_1/
+    │   ├── instructions.json
+    │   └── episode_1.hdf5
+    ├── ...
+    └── episode_299/
+
+3.2 将数据复制到 training_data
+
+    单任务结构如下：
+
+    cp -r processed_data/blocks_ranking_rgb_new-demo_clean_new-300 training_data/
+
+    最终目录结构：
+    training_data/
+    └── blocks_ranking_rgb_new-demo_clean_new-300/
+        ├── episode_0/
+        │   ├── instructions.json
+        │   └── episode_0.hdf5
+        ├── episode_1/
+        ├── ...
+        └── episode_299/
+
+
+================================================================================
+4. 生成 LeRobot 数据集格式
+================================================================================
+
+在生成 LeRobotDataset 格式数据之前，请确保 ~/.cache 下磁盘空间充足，
+因为生成 LeRobot 数据集会占用较多空间。
+数据集会写入 $XDG_CACHE_HOME，默认路径是 ~/.cache。
+如果 ~/.cache 空间不足，请设置：
+
+export XDG_CACHE_HOME=/path/to/your/cache
+
+然后生成 LeRobotDataset：
+
+# hdf5_path: 上一步 training_data 的路径
+# repo_id: 数据集名称（与后面 config.py 中的 repo_id 保持一致）
+bash generate.sh ./training_data/blocks_ranking_rgb_new-demo_clean_new-300 blocks_ranking_rgb_new
+
+LeRobotDataset 格式数据会写入：
+${XDG_CACHE_HOME}/huggingface/lerobot/blocks_ranking_rgb_new
+
+
+================================================================================
+5. 修改训练配置
+================================================================================
+
+编辑 src/openpi/training/config.py，找到 _CONFIGS 列表中的
+pi0_base_aloha_robotwin_lora（推荐 LoRA 微调），将其中的 repo_id 改为你的数据集名：
+
+    TrainConfig(
+        name="pi0_base_aloha_robotwin_lora",
+        ...
+        data=LeRobotAlohaDataConfig(
+            repo_id="blocks_ranking_rgb_new",   # <-- 改这里，原来是 "test"
+            adapt_to_pi=False,
+            ...
+        ),
+        ...
+    ),
+
+四个预置配置对比：
+
+| Config 名称                       | 模型        | 微调方式 | 显存需求          |
+|----------------------------------|------------|---------|------------------|
+| pi0_base_aloha_robotwin_lora     | pi0_base   | LoRA    | ~48GB, 1×A6000  |
+| pi0_fast_aloha_robotwin_lora     | pi0_fast   | LoRA    | ~24GB, 2×4090   |
+| pi0_base_aloha_robotwin_full     | pi0_base   | Full    | ~80GB, 2×A100   |
+| pi0_fast_aloha_robotwin_full     | pi0_fast   | Full    | ~40GB, 1×A100   |
+
+如果 GPU 显存不足：
+- 设置 fsdp_devices 参数（参考 config.py 第 352 行）
+- 或者减小 batch_size 参数（默认 32）
+- 也可以在 finetune.sh 中设置 XLA_PYTHON_CLIENT_PREALLOCATE=false（降低显存但训练变慢）
+
+300 条数据量不大，num_train_steps 可以适当减少（如 10000~15000）。
+
+
+================================================================================
+6. 计算归一化统计量
+================================================================================
+
+cd policy/pi0
+
+# 根据你的数据集计算 norm stats
+uv run scripts/compute_norm_stats.py --config-name pi0_base_aloha_robotwin_lora
+
+统计量会保存到 assets/pi0_base_aloha_robotwin_lora/blocks_ranking_rgb_new/ 目录下。
+
+
+================================================================================
+7. 微调模型
+================================================================================
+
+cd policy/pi0
+
+# train_config_name: config.py 中 _CONFIGS 里的名称
+# model_name: 自定义模型名称
+# gpu_use: 单卡填 GPU ID（如 0），多卡用逗号分隔（如 0,1,2,3）
+bash finetune.sh pi0_base_aloha_robotwin_lora blocks_ranking_rgb_new_lora 0
+
+Checkpoint 会保存在:
+policy/pi0/checkpoints/pi0_base_aloha_robotwin_lora/blocks_ranking_rgb_new_lora/
+
+训练日志上传到 wandb（项目名: openpi）。
+
+显存参考（batch_size=32）：
++--------+--------+------+------------+------------+
+| GPU 显存 | 微调方式 | GPU数 | fsdp_devices | 示例 GPU   |
++--------+--------+------+------------+------------+
+| 24G    | lora   | 2    | 2          | 4090(24G)  |
+| 40G    | lora   | 2    | 2          | A100(40G)  |
+| 48G    | lora   | 1    | 1          | A6000(48G) |
+| 40G    | full   | 4    | 4          | A100(40G)  |
+| 80G    | full   | 2    | 2          | A100(80G)  |
++--------+--------+------+------------+------------+
+
+
+================================================================================
+8. 在 RoboTwin 中评估
+================================================================================
+
+Checkpoint 保存在 policy/pi0/checkpoints/${train_config_name}/${model_name}/
+
+可以修改 deploy_policy.yml 中的 checkpoint_id 来选择评估的步数（默认 30000）。
+如果你的 num_train_steps 不是 30000，需要相应修改。
+
+8.1 在 demo_clean_new 场景评估（干净场景，测试任务学习情况）
+
+    cd /home/user/RoboTwin-main
+
+    bash policy/pi0/eval.sh blocks_ranking_rgb_new demo_clean_new \
+        pi0_base_aloha_robotwin_lora blocks_ranking_rgb_new_lora 0 0
+
+8.2 在 demo_randomized_new 场景评估（泛化场景，测试抗干扰能力）
+
+    bash policy/pi0/eval.sh blocks_ranking_rgb_new demo_randomized_new \
+        pi0_base_aloha_robotwin_lora blocks_ranking_rgb_new_lora 0 0
+
+参数说明:
+  - $1: task_name       = blocks_ranking_rgb_new
+  - $2: task_config     = demo_clean_new 或 demo_randomized_new
+  - $3: train_config_name = pi0_base_aloha_robotwin_lora
+  - $4: model_name      = blocks_ranking_rgb_new_lora
+  - $5: seed            = 0（随机种子，不同 seed 产生不同场景布局）
+  - $6: gpu_id          = 0
+
+8.3 想测试"clean 训练 → randomized 泛化"？
+
+    直接用 8.2 的命令即可——model_name 仍然是 clean 数据训出来的模型，
+    task_config 换成 demo_randomized_new。
+
+8.4 评估结果
+
+    结果保存在 eval_result/ 目录下：
+
+    eval_result/
+    └── blocks_ranking_rgb_new/
+        └── pi0/
+            ├── demo_clean_new/
+            │   └── blocks_ranking_rgb_new_lora/
+            │       └── <timestamp>/
+            │           ├── _result.txt        # 成功率（如 0.85 表示 85%）
+            │           ├── episode0.mp4       # 每个 episode 的录像
+            │           ├── episode1.mp4
+            │           └── ...
+            └── demo_randomized_new/
+                └── blocks_ranking_rgb_new_lora/
+                    └── <timestamp>/
+                        ├── _result.txt
+                        └── ...
+
+    - _result.txt: 单行数字，表示成功率（成功次数 / 100）
+    - episode*.mp4: head camera 视角的完整执行录像
+    - 终端实时输出: 每个 episode 的 Success/Fail + 当前累计成功率
+
+    每个场景评估固定运行 100 个 episode，使用 unseen instructions（训练时
+    没见过的语言措辞），测试模型对语言变化的泛化能力。
+
+
+================================================================================
+快速命令汇总（从 policy/pi0 目录执行）
+================================================================================
+
+# Step 1: 环境
+conda activate RoboTwin
+pip install uv
+GIT_LFS_SKIP_SMUDGE=1 uv sync
+
+# Step 2: 创建 randomized task config（手动）（忽略，已创建）
+# cp task_config/demo_clean_new.yml task_config/demo_randomized_new.yml
+# 编辑 demo_randomized_new.yml 开启 domain_randomization
+
+# Step 3: 数据预处理
+mkdir -p processed_data training_data
+bash process_data_pi0.sh blocks_ranking_rgb_new demo_clean_new 300
+cp -r processed_data/blocks_ranking_rgb_new-demo_clean_new-300 training_data/
+
+# Step 4: 生成 LeRobot 数据集
+bash generate.sh ./training_data/blocks_ranking_rgb_new-demo_clean_new-300 blocks_ranking_rgb_new
+
+# Step 5: 修改 config.py（手动）
+# repo_id="test" → repo_id="blocks_ranking_rgb_new"
+
+# Step 6: 计算 norm stats
+uv run scripts/compute_norm_stats.py --config-name pi0_base_aloha_robotwin_lora
+
+# Step 7: 微调
+bash finetune.sh pi0_base_aloha_robotwin_lora blocks_ranking_rgb_new_lora 0
+
+# Step 8: 评估
+cd /home/user/RoboTwin-main
+bash policy/pi0/eval.sh blocks_ranking_rgb_new demo_clean_new pi0_base_aloha_robotwin_lora blocks_ranking_rgb_new_lora 0 0
+bash policy/pi0/eval.sh blocks_ranking_rgb_new demo_randomized_new pi0_base_aloha_robotwin_lora blocks_ranking_rgb_new_lora 0 0

@@ -1,0 +1,115 @@
+============================================================
+RoboTwin 安装问题总结与解决策略
+============================================================
+
+环境：WSL (Linux), conda-forge, CUDA 13.3 GPU Driver
+目标：RoboTwin 2.0 + PyTorch 2.4.1 (CUDA 12.1)
+
+------------------------------------------------------------
+问题 1: conda 环境装了 GraalPy 而非 CPython
+------------------------------------------------------------
+原因:
+  conda-forge 在 Linux 上默认解析 python=3.10 可能拉到 graalpy
+  (JVM 实现的 Python)，PyTorch C 扩展完全不兼容。
+
+解决:
+  conda create -n RoboTwin python=3.10 cpython -c conda-forge
+  关键：明确指定 "cpython" 包名，避免 graalpy。
+
+------------------------------------------------------------
+问题 2: CUDA 版本不匹配 — nvcc 13.3 vs PyTorch 12.1
+------------------------------------------------------------
+原因:
+  GPU 驱动很新，自带的 nvcc 是 13.3；PyTorch 2.4.1 预编译版
+  用的是 CUDA 12.1。编译 curobo 时 PyTorch 的 cpp_extension
+  会检查 CUDA 版本一致性，不匹配直接报错。
+
+解决:
+  conda install -c conda-forge cuda-nvcc=12.1 cuda-toolkit=12.1
+  export CUDA_HOME=$CONDA_PREFIX
+  export PATH=$CONDA_PREFIX/bin:$PATH
+  让 nvcc 版本与 PyTorch CUDA 版本对齐。
+
+------------------------------------------------------------
+问题 3: pip 和包管理混乱
+------------------------------------------------------------
+原因:
+  - which pip 指向 /usr/bin/pip (系统 pip)，而不是 conda 环境的 pip
+  - 系统 pip 没有 conda 环境 site-packages 的写权限
+  - pip 自动降级为 --user 模式，把包装到 ~/.local/
+  - 导致依赖分散两处，互相找不到，补一个漏一个
+
+解决:
+  conda install pip -c conda-forge    # 在 conda 环境内装 pip
+  hash -r                             # 刷新命令缓存
+  which pip                           # 确认指向 conda 环境
+  pip install -r requirements.txt     # 所有包统一在 conda 环境内
+
+------------------------------------------------------------
+问题 4: setuptools 版本过高/过低
+------------------------------------------------------------
+原因:
+  - setuptools >= 81 移除了 pkg_resources (被弃用但仍有包依赖)
+  - sapien 的 __init__.py 第一句就是 import pkg_resources
+  - 系统自带 setuptools 59.6.0 太旧，与新版 setuptools-scm 不兼容
+
+解决:
+  pip install setuptools==68.2
+  68.x 同时兼容：有 pkg_resources，且与新版 setuptools-scm 兼容。
+
+------------------------------------------------------------
+问题 5: WSL /mnt/d/ 文件系统权限问题
+------------------------------------------------------------
+原因:
+  WSL 挂载的 Windows NTFS 分区 (/mnt/d/) 权限模型与 Linux 不同，
+  可能导致 pip 检测 site-packages 为不可写、软链接失败等。
+
+解决:
+  将项目从 /mnt/d/RoboTwin-main 移到 ~/RoboTwin-main
+  (Linux 原生 ext4 文件系统)
+
+------------------------------------------------------------
+问题 6: pip install 时的构建隔离 (build isolation)
+------------------------------------------------------------
+原因:
+  pyproject.toml 的构建默认创建临时隔离环境，build 时 import torch
+  会因为隔离环境里没有 torch 而失败。curobo 和 pytorch3d 都有此问题。
+
+解决:
+  pip install -e . --no-build-isolation
+  pip install "git+...pytorch3d.git@stable" --no-build-isolation
+  --no-build-isolation 让构建进程能访问已安装的 torch。
+
+------------------------------------------------------------
+问题 7: warp-lang 版本过高 (1.14.0) → 无 warp.torch
+------------------------------------------------------------
+原因:
+  warp-lang 1.14.0 移除了 warp.torch 子模块，但 curobo v0.7.8
+  依赖 warp.torch 做 warp ↔ PyTorch 张量转换。
+
+解决:
+  pip install warp-lang==1.3.0
+
+------------------------------------------------------------
+额外修改（官方 _install.sh 脚本包含）
+------------------------------------------------------------
+
+1. mplib/planner.py 行 807 — 移除 "or collide"
+   路径: $(pip show mplib | grep Location | awk '{print $2}')/mplib/planner.py
+   改动: 删除碰撞检测短路条件，避免规划器因误检碰撞而过早退出
+
+2. sapien/wrapper/urdf_loader.py 行 667 — 添加 UTF-8 编码
+   路径: $(pip show sapien | grep Location | awk '{print $2}')/sapien/wrapper/urdf_loader.py
+   改动: open(urdf_file, "r") → open(urdf_file, "r", encoding="utf-8")
+
+------------------------------------------------------------
+最终可用环境关键版本
+------------------------------------------------------------
+Python:      3.10.x (标准 CPython)
+torch:       2.4.1+cu121
+CUDA nvcc:   12.1.105
+curobo:      0.7.8
+warp-lang:   1.3.0
+setuptools:  68.2
+mplib:       0.2.1
+sapien:      3.0.0b1
